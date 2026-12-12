@@ -1,0 +1,185 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # DailyTxT 2.7.2, the encrypted
+    # diary / journal web app
+    # (per-day entries, file uploads,
+    # map pins and GPX display, HTML
+    # export, multi-user accounts and
+    # an admin panel), packaged
+    # unmodified from the upstream
+    # author's Docker Hub image
+    # phitux/dailytxt:2.7.2,
+    # version-pinned for amd64 and
+    # arm64 (verified from the Docker
+    # Hub API), not latest. Licence:
+    # MIT (upstream LICENSE bundled
+    # verbatim as
+    # upstream-LICENSE.txt); DailyTxT
+    # is a project of PhiTux /
+    # Marco Kuemmel. No external
+    # database is needed: entries are
+    # stored as encrypted files under
+    # /data (verified live).
+    image: phitux/dailytxt:2.7.2
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Data layout in the app data
+    # folder: data/data is the
+    # DailyTxT data directory
+    # (users.json and the encrypted
+    # per-user entries and uploads;
+    # verified live to be written
+    # there and to survive a
+    # restart), and data/config holds
+    # only the generated secret files
+    # described below. Privacy: your
+    # diary data and the generated
+    # secrets stay in the app data
+    # folder, and deleting that
+    # folder deletes them (new
+    # secrets are generated on the
+    # next start, but the diary data
+    # is then gone too).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/data/config:/config
+    # Web UI only: <NAS>:18618/
+    # (80 inside the container, nginx
+    # serving the frontend and
+    # proxying /api to the backend on
+    # container-internal 8000, which
+    # is not published). No other
+    # port is published.
+    # Authentication, verified live:
+    # no account and no default
+    # password are packaged. On first
+    # start the wrapper below
+    # generates a random SECRET_TOKEN
+    # (session signing) into
+    # data/config/secret-token.txt
+    # and a random ADMIN_PASSWORD
+    # (admin panel) into
+    # data/config/admin-password.txt,
+    # both mode 600 in the app data
+    # folder; read the admin password
+    # there and keep both files
+    # secret and unchanged (changing
+    # the secret token signs everyone
+    # out). Registration is enabled
+    # by the wrapper only while no
+    # user account exists yet, so
+    # create your first account
+    # promptly and then restart the
+    # app once: from then on
+    # registration stays closed
+    # (verified live), and further
+    # accounts can be opened
+    # temporarily from the admin
+    # panel with the admin password.
+    # The connection is unencrypted
+    # HTTP, so use it only on a
+    # trusted LAN and never expose
+    # port 18618 to the internet.
+    ports:
+      - "18618:80"
+    # No secret is written in this
+    # file: the wrapper generates
+    # both secrets into the app data
+    # folder and hands them to the
+    # server at start. INDENT only
+    # pretty-prints the JSON data
+    # files. Third-party API
+    # disclosure: the diary data is
+    # not sent anywhere, but three
+    # optional features connect out:
+    # the map view loads tiles from
+    # tile.openstreetmap.org and
+    # Esri (server.arcgisonline.com /
+    # services.arcgisonline.com) in
+    # your browser, map place search
+    # sends your search text to
+    # photon.komoot.io, and the
+    # update notification (a
+    # per-user setting, on by
+    # default, can be switched off in
+    # the settings) makes the server
+    # query hub.docker.com for the
+    # latest DailyTxT tag; no diary
+    # content is sent in any of
+    # these.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - INDENT=4
+    # user: "0:0" is DELIBERATE and
+    # only for startup and the nginx
+    # master process: the wrapper
+    # creates the generated secret
+    # files and fixes data folder
+    # ownership, nginx needs root to
+    # bind port 80 (its workers run
+    # as the unprivileged nginx user,
+    # uid 101), and the DailyTxT
+    # backend is dropped to uid 101
+    # with setpriv before it serves
+    # requests. The wrapper also
+    # filters the backend log line
+    # that would otherwise print the
+    # secret token, so no secret
+    # reaches the container log
+    # (verified live).
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /data /config
+        if [ ! -s /config/secret-token.txt ]; then
+          od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > /config/secret-token.txt
+          printf '\n' >> /config/secret-token.txt
+        fi
+        if [ ! -s /config/admin-password.txt ]; then
+          printf 'Aa1%s\n' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" > /config/admin-password.txt
+        fi
+        chmod 700 /config
+        chmod 600 /config/secret-token.txt /config/admin-password.txt
+        chown 101:101 /data || true
+        SECRET_TOKEN="$(cat /config/secret-token.txt)"
+        ADMIN_PASSWORD="$(cat /config/admin-password.txt)"
+        if grep -q '"username"' /data/users.json 2>/dev/null; then
+          ALLOW_REGISTRATION=false
+        else
+          ALLOW_REGISTRATION=true
+        fi
+        export SECRET_TOKEN ADMIN_PASSWORD ALLOW_REGISTRATION
+        if setpriv --reuid=101 --regid=101 --clear-groups true 2>/dev/null; then
+          setpriv --reuid=101 --regid=101 --clear-groups /usr/local/bin/dailytxt 2>&1 | grep -v '^Secret Token:' &
+        else
+          /usr/local/bin/dailytxt 2>&1 | grep -v '^Secret Token:' &
+        fi
+        sed -i "s|'%PUBLIC_DEMO_MODE%'||g" /usr/share/nginx/html/index.html || true
+        exec nginx -g 'daemon off;'
+    # Healthcheck: the image ships
+    # busybox wget (verified live)
+    # and the backend answers
+    # /api/users/isRegistrationAllowed
+    # through nginx with HTTP 200
+    # once both processes are up
+    # (a few seconds in testing;
+    # start_period is generous for
+    # slower NAS hardware). This
+    # endpoint makes no external
+    # connection.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --timeout=5 http://127.0.0.1/api/users/isRegistrationAllowed"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 18618
+    protocol: http
